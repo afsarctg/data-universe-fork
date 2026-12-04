@@ -12,8 +12,8 @@ def _selects(label, hashtags, row_label=None):
     con = sqlite3.connect(":memory:")
     con.execute("CREATE TABLE t (label TEXT, content TEXT)")
     con.execute("INSERT INTO t VALUES (?, ?)", (row_label, json.dumps({"tweet_hashtags": hashtags})))
-    where = S3PartitionedUploader._build_label_conditions(DataSource.X.value, label)
-    return con.execute(f"SELECT COUNT(*) FROM t WHERE {where}").fetchone()[0] == 1
+    where, params = S3PartitionedUploader._build_label_conditions(DataSource.X.value, label)
+    return con.execute(f"SELECT COUNT(*) FROM t WHERE {where}", params).fetchone()[0] == 1
 
 
 class TestUploaderCashtagLabel(unittest.TestCase):

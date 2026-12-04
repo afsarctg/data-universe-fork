@@ -17,7 +17,7 @@ import bittensor as bt
 import sqlite3
 import secrets
 from contextlib import contextmanager
-from typing import List, Dict
+from typing import List, Dict, Tuple
 from common.api_client import DataUniverseApiClient
 from common.data import DataSource
 
@@ -190,42 +190,33 @@ class S3PartitionedUploader:
             return {}
 
     @staticmethod
-    def _build_label_conditions(source: int, label: str) -> str:
-        """Source-aware SQL WHERE fragment matching ``label`` (joined by OR)."""
+    def _build_label_conditions(source: int, label: str) -> Tuple[str, List[str]]:
+        """Source-aware SQL WHERE fragment matching ``label`` (joined by OR) and its bound parameters."""
         normalized = label.lower().strip()
         if source == DataSource.REDDIT.value:
-            parts = [
-                f"LOWER(label) = '{normalized}'",
-                f"LOWER(label) = 'r/{normalized.removeprefix('r/')}'",
-            ]
-        else:
-            # Cashtag labels ($AAPL) are stored by the reference scraper as '#aapl', so strip
-            # '$' as well as '#'; the raw '$aapl' form is still matched for scrapers that keep it.
-            without_hash = normalized.lstrip('#$')
-            forms = dict.fromkeys([f"#{without_hash}", without_hash, normalized])
-            parts = []
-            for form in forms:
-                parts.append(f"EXISTS (SELECT 1 FROM json_each(content, '$.tweet_hashtags') WHERE LOWER(value) = '{form}')")
-            for form in forms:
-                parts.append(f"LOWER(label) = '{form}'")
-        return " OR ".join(parts)
+            return "LOWER(label) = ? OR LOWER(label) = ?", [normalized, f"r/{normalized.removeprefix('r/')}"]
+        # Cashtag labels ($AAPL) are stored by the reference scraper as '#aapl', so strip
+        # '$' as well as '#'; the raw '$aapl' form is still matched for scrapers that keep it.
+        without_hash = normalized.lstrip('#$')
+        forms = list(dict.fromkeys([f"#{without_hash}", without_hash, normalized]))
+        parts = ["EXISTS (SELECT 1 FROM json_each(content, '$.tweet_hashtags') WHERE LOWER(value) = ?)"] * len(forms)
+        parts += ["LOWER(label) = ?"] * len(forms)
+        return " OR ".join(parts), forms + forms
 
     @staticmethod
-    def _build_keyword_conditions(source: int, keyword: str) -> str:
-        """Source-aware SQL WHERE fragment matching ``keyword`` in text fields (joined by OR)."""
+    def _build_keyword_conditions(source: int, keyword: str) -> Tuple[str, List[str]]:
+        """Source-aware SQL WHERE fragment matching ``keyword`` in text fields (joined by OR) and its bound parameters."""
         normalized = keyword.lower().strip()
         if source == DataSource.REDDIT.value:
-            parts = [
-                f"LOWER(JSON_EXTRACT(content, '$.body')) LIKE '%{normalized}%'",
-                f"LOWER(JSON_EXTRACT(content, '$.title')) LIKE '%{normalized}%'",
-            ]
+            fields = ["$.body", "$.title"]
         else:
-            parts = [f"LOWER(JSON_EXTRACT(content, '$.text')) LIKE '%{normalized}%'"]
-        return " OR ".join(parts)
+            fields = ["$.text"]
+        parts = [f"LOWER(JSON_EXTRACT(content, '{f}')) LIKE '%' || ? || '%'" for f in fields]
+        return " OR ".join(parts), [normalized] * len(fields)
 
     def _get_label_data(self, source: int, label: str, limit: int) -> pd.DataFrame:
         """Get all rows matching exact label, capped at ``limit``."""
-        label_condition_sql = self._build_label_conditions(source, label)
+        label_condition_sql, label_params = self._build_label_conditions(source, label)
 
         query = f"""
             SELECT uri, datetime, label, content
@@ -234,7 +225,7 @@ class S3PartitionedUploader:
             ORDER BY datetime ASC, uri ASC
             LIMIT ?
         """
-        params = [source, limit]
+        params = [source, *label_params, limit]
 
         try:
             with self.get_db_connection() as conn:
@@ -249,7 +240,7 @@ class S3PartitionedUploader:
 
     def _get_keyword_data(self, source: int, keyword: str, limit: int) -> pd.DataFrame:
         """Get all rows where the keyword appears in text content, capped at ``limit``."""
-        content_condition_sql = self._build_keyword_conditions(source, keyword)
+        content_condition_sql, content_params = self._build_keyword_conditions(source, keyword)
 
         query = f"""
             SELECT uri, datetime, label, content
@@ -258,7 +249,7 @@ class S3PartitionedUploader:
             ORDER BY datetime ASC, uri ASC
             LIMIT ?
         """
-        params = [source, limit]
+        params = [source, *content_params, limit]
 
         try:
             with self.get_db_connection() as conn:
@@ -273,8 +264,8 @@ class S3PartitionedUploader:
 
     def _get_label_and_keyword_data(self, source: int, label: str, keyword: str, limit: int) -> pd.DataFrame:
         """Get all rows matching BOTH the label AND the keyword, capped at ``limit``."""
-        label_condition_sql = self._build_label_conditions(source, label)
-        content_condition_sql = self._build_keyword_conditions(source, keyword)
+        label_condition_sql, label_params = self._build_label_conditions(source, label)
+        content_condition_sql, content_params = self._build_keyword_conditions(source, keyword)
 
         query = f"""
             SELECT uri, datetime, label, content
@@ -285,7 +276,7 @@ class S3PartitionedUploader:
             ORDER BY datetime ASC, uri ASC
             LIMIT ?
         """
-        params = [source, limit]
+        params = [source, *label_params, *content_params, limit]
 
         try:
             with self.get_db_connection() as conn:
